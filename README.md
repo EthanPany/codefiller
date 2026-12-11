@@ -2,6 +2,8 @@
 
 # CodeFiller
 
+[![CI](https://github.com/EthanPany/codefiller/actions/workflows/ci.yml/badge.svg)](https://github.com/EthanPany/codefiller/actions/workflows/ci.yml)
+
 If you use iCloud Passwords in Chrome or another Chromium browser, you've seen this: every time the browser restarts, the extension locks, macOS shows a 6-digit code, and you type it into the extension popup by hand. Over and over.
 
 CodeFiller is a small menu bar app that does the typing for you. When the code dialog shows up, it reads the code and fills it into the extension popup.
@@ -18,7 +20,15 @@ Idle, it uses about 0% CPU and ~8 MB of memory.
 
 ## Install
 
-You need macOS 14 or later and the Xcode command line tools (`xcode-select --install`).
+Needs macOS 14 or later.
+
+**Download:** grab the zip from [Releases](https://github.com/EthanPany/codefiller/releases/latest), unzip, and move `CodeFiller.app` to Applications. It isn't notarized, so clear the quarantine flag once:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/CodeFiller.app
+```
+
+**Or build it yourself** (needs the Xcode command line tools, `xcode-select --install`):
 
 ```sh
 git clone https://github.com/EthanPany/codefiller.git
@@ -53,6 +63,10 @@ Check the log at `~/Library/Logs/CodeFiller.log`. There are also a few debug mod
 - This only automates typing on your own machine. The code still comes from Apple's dialog, so it doesn't bypass anything; it just saves you the typing.
 - Built for a Chromium browser with the iCloud Passwords extension. It should work with Chrome, Edge, Brave, Arc and friends, but I've mostly used it with one.
 - Without `setup-signing.sh`, the app is ad hoc signed and macOS asks for permissions again after each rebuild.
+
+## Contributing
+
+PRs welcome. `main` is protected: open a PR, CI has to pass (build + `tests/run.sh`), and it gets squash merged. Releases are cut by pushing a `v*` tag.
 
 ## License
 
