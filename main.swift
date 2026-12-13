@@ -235,21 +235,48 @@ final class Watcher {
         let running = ids.compactMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first }
         guard !running.isEmpty else { log("none of the selected browsers are running"); return }
 
-        var target = running[0]
-        var field: AXUIElement?
-        for app in running {
-            if let f = findCodeField(pid: app.processIdentifier) { target = app; field = f; break }
+        // The popup can take a moment to show its boxes, so look a few times.
+        var found: (app: NSRunningApplication, boxes: [AXUIElement])?
+        for _ in 0..<6 where found == nil {
+            for app in running {
+                if let boxes = findCodeBoxes(pid: app.processIdentifier) { found = (app, boxes); break }
+            }
+            if found == nil { try? await Task.sleep(nanoseconds: 300_000_000) }
         }
+        // Never type blind: Apple's dialog or a web page would get the digits.
+        guard let (app, boxes) = found else {
+            log("couldn't find the six code boxes in the extension popup; not typing")
+            return
+        }
+        log("found code boxes in \(app.localizedName ?? "browser") at \(axFrame(boxes[0]).map { "\(Int($0.minX)),\(Int($0.minY))" } ?? "?")")
 
-        target.activate()
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        if let field {
-            focusAndClick(field)
-            try? await Task.sleep(nanoseconds: 150_000_000)
-        } else {
-            log("couldn't find the extension's code boxes in \(target.localizedName ?? "browser"); typing into whatever has focus")
+        // Bring the browser and its popup to the front. Apple's dialog holds
+        // focus, and plain activate() is often ignored on recent macOS.
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        app.activate()
+        if let win = axAttr(boxes[0], kAXWindowAttribute) {
+            let w = win as! AXUIElement
+            AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
         }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        focusAndClick(boxes[0])
+        try? await Task.sleep(nanoseconds: 150_000_000)
         typeDigits(code)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        // If the popup didn't move focus between boxes, fill each box itself.
+        if filledCount(boxes) < boxes.count {
+            log("only \(filledCount(boxes))/\(boxes.count) boxes filled, typing box by box")
+            for (box, digit) in zip(boxes, code) {
+                focusAndClick(box)
+                usleep(80_000)
+                typeDigits(String(digit))
+            }
+        }
+        log("filled \(filledCount(boxes))/\(boxes.count) boxes")
 
         if pressDoneAfterFill {
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -287,28 +314,46 @@ func collectTextFields(_ el: AXUIElement, into out: inout [AXUIElement], budget:
     for c in axChildren(el) { collectTextFields(c, into: &out, budget: &budget, depth: depth + 1) }
 }
 
-/// Finds the first box of the extension's code entry: the browser window with
-/// 6+ text fields (one per digit) and the fewest fields overall, which skips
-/// big web pages. Returns the leftmost field.
-func findCodeField(pid: pid_t, verbose: Bool = false) -> AXUIElement? {
+/// Finds the extension's code entry: six small text fields side by side.
+/// Looking for that exact shape keeps it away from web page inputs.
+/// Returns the boxes left to right.
+func findCodeBoxes(pid: pid_t, verbose: Bool = false) -> [AXUIElement]? {
     let app = AXUIElementCreateApplication(pid)
     // Chromium only builds its web content AX tree when asked.
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-    var best: (fields: [AXUIElement], area: CGFloat)?
     for win in (axAttr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
         var fields: [AXUIElement] = []
         var budget = 4000
         collectTextFields(win, into: &fields, budget: &budget)
-        let frame = axFrame(win) ?? .zero
-        if verbose {
-            print("window title=\(axAttr(win, kAXTitleAttribute) as? String ?? "") frame=\(frame) textFields=\(fields.count)")
+        let boxes = fields.compactMap { f -> (AXUIElement, CGRect)? in
+            guard let r = axFrame(f), r.width > 0, r.width < 90, r.height < 90 else { return nil }
+            return (f, r)
         }
-        guard fields.count >= 6 else { continue }
-        let area = frame.width * frame.height
-        if best == nil || area < best!.area { best = (fields, area) }
+        if verbose {
+            print("window title=\(axAttr(win, kAXTitleAttribute) as? String ?? "") frame=\(axFrame(win) ?? .zero) textFields=\(fields.count) small=\(boxes.count)")
+        }
+        // Group the small fields into rows by their vertical center.
+        var rows: [[(AXUIElement, CGRect)]] = []
+        for b in boxes {
+            if let i = rows.firstIndex(where: { abs($0[0].1.midY - b.1.midY) < 6 }) { rows[i].append(b) } else { rows.append([b]) }
+        }
+        for row in rows where row.count >= 6 {
+            let sorted = row.sorted { $0.1.minX < $1.1.minX }
+            // Same size and close together, like the six digit boxes.
+            let first = sorted[0].1
+            let six = Array(sorted.prefix(6))
+            let sameSize = six.allSatisfy { abs($0.1.width - first.width) < 4 && abs($0.1.height - first.height) < 4 }
+            let span = six[5].1.maxX - six[0].1.minX
+            if sameSize && span < first.width * 10 { return six.map { $0.0 } }
+        }
     }
-    return best?.fields.min { (axFrame($0)?.minX ?? 0) < (axFrame($1)?.minX ?? 0) }
+    return nil
+}
+
+/// How many of the boxes have something in them.
+func filledCount(_ boxes: [AXUIElement]) -> Int {
+    boxes.filter { !((axAttr($0, kAXValueAttribute) as? String) ?? "").isEmpty }.count
 }
 
 /// Focuses the element and clicks its center, then puts the mouse back.
@@ -363,10 +408,10 @@ if CommandLine.arguments.contains("--ax") {
             print("\(id): not running"); continue
         }
         print("\(id):")
-        if let f = findCodeField(pid: b.processIdentifier, verbose: true) {
-            print("  first code box at \(axFrame(f) ?? .zero)")
+        if let boxes = findCodeBoxes(pid: b.processIdentifier, verbose: true) {
+            print("  code boxes found, first at \(axFrame(boxes[0]) ?? .zero)")
         } else {
-            print("  no window with 6+ text fields (open the extension popup first)")
+            print("  no row of six code boxes (open the extension popup first)")
         }
     }
     exit(0)
